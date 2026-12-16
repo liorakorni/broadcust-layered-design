@@ -1,0 +1,136 @@
+{
+  "Comment": "Image-to-text-HTML. State carries only jobId and small pointers - never image bytes or HTML. Every routing decision is computed by the stage and returned as artifacts.next; repair budgets are bounded per job in DynamoDB, not here.",
+  "StartAt": "Ingest",
+  "TimeoutSeconds": 1800,
+  "States": {
+    "Ingest": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_INGEST" },
+      "ResultPath": "$.result",
+      "Retry": [
+        { "ErrorEquals": ["ReferenceFetchFailed"], "IntervalSeconds": 3, "MaxAttempts": 2, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "Transcribe"
+    },
+
+    "Transcribe": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_TRANSCRIBE" },
+      "ResultPath": "$.result",
+      "Comment": "Vision call (no image generation), so malformed output is retried.",
+      "Retry": [
+        { "ErrorEquals": ["InvalidModelJson", "InvalidScene", "ProviderError", "ProviderTimeout", "ProviderRateLimited"],
+          "IntervalSeconds": 5, "MaxAttempts": 2, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "Clean"
+    },
+
+    "Clean": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_CLEAN" },
+      "ResultPath": "$.result",
+      "Comment": "Paid image edit. ProviderOutcomeUnknown is deliberately NOT retried - a retry is what would pay twice.",
+      "Retry": [
+        { "ErrorEquals": ["ProviderRateLimited"], "IntervalSeconds": 20, "MaxAttempts": 2, "BackoffRate": 2 },
+        { "ErrorEquals": ["MediaDeliveryUnavailable"], "IntervalSeconds": 5, "MaxAttempts": 1, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "AfterClean"
+    },
+
+    "AfterClean": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.result.artifacts.next", "StringEquals": "BUILD", "Next": "Build" },
+        { "Variable": "$.result.artifacts.next", "StringEquals": "CLEAN", "Next": "Clean" }
+      ],
+      "Default": "Finalize"
+    },
+
+    "Build": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_BUILD" },
+      "ResultPath": "$.result",
+      "Retry": [
+        { "ErrorEquals": ["MediaDeliveryUnavailable", "RenderFailed"], "IntervalSeconds": 5, "MaxAttempts": 2, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "Render"
+    },
+
+    "Render": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_RENDER" },
+      "ResultPath": "$.result",
+      "Retry": [
+        { "ErrorEquals": ["RenderFailed"], "IntervalSeconds": 5, "MaxAttempts": 1, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "Review"
+    },
+
+    "Review": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_REVIEW" },
+      "ResultPath": "$.result",
+      "Retry": [
+        { "ErrorEquals": ["InvalidModelJson", "ProviderError", "ProviderTimeout", "ProviderRateLimited"],
+          "IntervalSeconds": 5, "MaxAttempts": 2, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "FinalizeAfterFailure" } ],
+      "Next": "AfterReview"
+    },
+
+    "AfterReview": {
+      "Type": "Choice",
+      "Comment": "CLEAN: the one image correction. BUILD: an HTML/CSS round (no image call). Both bounded per job by conditional counters.",
+      "Choices": [
+        { "Variable": "$.result.artifacts.next", "StringEquals": "CLEAN", "Next": "Clean" },
+        { "Variable": "$.result.artifacts.next", "StringEquals": "BUILD", "Next": "Build" }
+      ],
+      "Default": "Finalize"
+    },
+
+    "Finalize": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_FINALIZE" },
+      "ResultPath": "$.result",
+      "Retry": [
+        { "ErrorEquals": ["MediaDeliveryUnavailable"], "IntervalSeconds": 5, "MaxAttempts": 2, "BackoffRate": 2 }
+      ],
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "RecordFailure" } ],
+      "Next": "Succeeded"
+    },
+
+    "FinalizeAfterFailure": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Comment": "Delivers the best earlier usable candidate with warnings, or records FAILED when there is none.",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_FINALIZE", "failure.$": "$.failure" },
+      "ResultPath": "$.result",
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.finalizeFailure", "Next": "RecordFailure" } ],
+      "Next": "Succeeded"
+    },
+
+    "RecordFailure": {
+      "Type": "Task",
+      "Resource": "${WorkerFunctionArn}",
+      "Parameters": { "jobId.$": "$.jobId", "stage": "TEXT_FINALIZE", "recordFailure": true, "failure.$": "$.failure" },
+      "ResultPath": "$.recorded",
+      "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.recordError", "Next": "Failed" } ],
+      "Next": "Failed"
+    },
+
+    "Succeeded": { "Type": "Succeed" },
+    "Failed": { "Type": "Fail" }
+  }
+}

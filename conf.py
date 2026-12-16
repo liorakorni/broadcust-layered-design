@@ -134,6 +134,30 @@ APPROVED_FONT_FAMILIES = tuple(
 )
 
 
+# --- Image-to-text-HTML (handler_text_html.py) -------------------------------
+# A separate deployment (serverless.text-html.yml) that reuses this package. It
+# uses the same configured models as the layered pipeline: SCENE_MODEL for
+# transcription, IMAGE_MODEL for text removal, REVIEW_MODEL for visual review.
+TEXT_HTML_PIPELINE_VERSION = "text-only-v1"
+#: Source images must start with one of these https URL prefixes, in addition to
+#: the AUTHORIZED_IMAGE_ORIGINS host check. Empty means "any path on an
+#: authorized origin".
+TEXT_HTML_SOURCE_PREFIXES = tuple(
+    p.strip()
+    for p in os.environ.get("TEXT_HTML_SOURCE_PREFIXES", "").split(",")
+    if p.strip()
+)
+TEXT_HTML_MAX_SOURCE_BYTES = 20 * 1024 * 1024
+TEXT_HTML_MIN_SIDE = 128
+TEXT_HTML_MAX_SIDE = 4096
+TEXT_HTML_MAX_PIXELS = 16_000_000
+TEXT_HTML_MAX_INSTRUCTIONS = 4000
+TEXT_HTML_MAX_BLOCKS = 60
+#: At most one image-cleaning correction and two HTML/CSS rounds per job.
+TEXT_HTML_MAX_IMAGE_CORRECTIONS = 1
+TEXT_HTML_MAX_HTML_CORRECTIONS = 2
+
+
 class ConfigurationError(RuntimeError):
     """Raised at startup when required configuration is absent."""
 

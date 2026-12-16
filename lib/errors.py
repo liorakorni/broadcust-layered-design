@@ -69,7 +69,22 @@ class Stage:
         FINALIZE,
     )
 
-    ALL = (ACCEPT_REQUEST,) + PIPELINE + (DESIGN_STATE, REPAIR)
+    # Image-to-text-HTML workflow (handler_text_html.py, a separate deployment).
+    # Its own stages, so its artifact keys and progress never look like a
+    # layered-design job's. Not part of PIPELINE: the layered workflow never runs them.
+    TEXT_INGEST = "TEXT_INGEST"
+    TEXT_TRANSCRIBE = "TEXT_TRANSCRIBE"
+    TEXT_CLEAN = "TEXT_CLEAN"
+    TEXT_BUILD = "TEXT_BUILD"
+    TEXT_RENDER = "TEXT_RENDER"
+    TEXT_REVIEW = "TEXT_REVIEW"
+    TEXT_FINALIZE = "TEXT_FINALIZE"
+    TEXT_HTML_PIPELINE = (
+        TEXT_INGEST, TEXT_TRANSCRIBE, TEXT_CLEAN, TEXT_BUILD, TEXT_RENDER,
+        TEXT_REVIEW, TEXT_FINALIZE,
+    )
+
+    ALL = (ACCEPT_REQUEST,) + PIPELINE + (DESIGN_STATE, REPAIR) + TEXT_HTML_PIPELINE
 
     #: Workflow operations that run inside a stage rather than being one. They
     #: are what a caller needs to know to tell a text repair's failure from the
@@ -160,6 +175,12 @@ class Code:
     STALE_DESIGN_VERSION = "STALE_DESIGN_VERSION"
     DESIGN_NOT_EDITABLE = "DESIGN_NOT_EDITABLE"
     INVALID_EDIT = "INVALID_EDIT"
+
+    # Image-to-text-HTML
+    #: The image editor returned a frame that does not line up with the source.
+    EDIT_MISALIGNED = "EDIT_MISALIGNED"
+    #: The source contains something the editor's HTML contract cannot represent.
+    CONTRACT_CONFLICT = "CONTRACT_CONFLICT"
 
     INTERNAL = "INTERNAL"
 

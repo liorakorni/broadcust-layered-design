@@ -1,0 +1,210 @@
+# Image-to-text-HTML: a SEPARATE stack beside broadcust-layered-design.
+#
+# Deploy:  npx serverless deploy --config serverless.text-html.yml --stage dev
+#
+# It shares only code (the same container image definition, lib/ and prompts/)
+# and the existing configuration (config.<stage>.json: the OpenAI key and the
+# Cloudinary secret ARN). It owns its functions, jobs table, artifact bucket and
+# workflow, so deploying or removing it cannot change the layered-design stack,
+# its functions, routes or data.
+service: broadcust-image-to-text-html
+frameworkVersion: '4'
+
+provider:
+  name: aws
+  architecture: x86_64
+  region: us-east-1
+  deploymentBucket:
+    name: serverless-framework-deployments-us-east-1-b707af47-ecca
+  environment:
+    JOBS_TABLE: ${self:service}-${sls:stage}-jobs
+    ARTIFACT_BUCKET: ${self:service}-${sls:stage}-artifacts
+    WORKFLOW_ARN: !Ref TextHtmlWorkflow
+    OPENAI_API_KEY: ${file(./config.${sls:stage}.json):openai_api_key}
+    CLOUDINARY_SECRET_ARN: ${file(./config.${sls:stage}.json):cloudinary_secret_arn}
+    CLOUDINARY_FOLDER: image-to-text-html-${sls:stage}
+    # Same models as layered-design (conf.py defaults); set here only to override.
+    AUTHORIZED_IMAGE_ORIGINS: ${param:imageOrigins, 'res.cloudinary.com'}
+    TEXT_HTML_SOURCE_PREFIXES: ${param:sourcePrefixes, ''}
+  ecr:
+    images:
+      text_html_image:
+        path: ./
+        platform: linux/amd64
+        buildOptions:
+          - --provenance=false
+          - --sbom=false
+
+functions:
+  api:
+    name: ${self:service}-${sls:stage}-api
+    image:
+      name: text_html_image
+      command:
+        - handler_text_html.api
+    memorySize: 512
+    timeout: 30
+    role: TextHtmlApiRole
+
+  worker:
+    name: ${self:service}-${sls:stage}-worker
+    image:
+      name: text_html_image
+      command:
+        - handler_text_html.stage
+    # Up to 16 MP images are decoded, masked and composited in Pillow, and
+    # Chromium renders the same canvas: more memory than the layered stage.
+    memorySize: 3008
+    # Provider deadlines are 180 s (image) and 120 s (vision); one stage per call.
+    timeout: 300
+    ephemeralStorageSize: 2048
+    role: TextHtmlWorkerRole
+
+resources:
+  Resources:
+    TextHtmlJobsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:service}-${sls:stage}-jobs
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: pk
+            AttributeType: S
+        KeySchema:
+          - AttributeName: pk
+            KeyType: HASH
+        TimeToLiveSpecification:
+          AttributeName: expiresAt
+          Enabled: true
+
+    TextHtmlArtifactBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:service}-${sls:stage}-artifacts
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+        LifecycleConfiguration:
+          Rules:
+            # Same retention policy as layered-design: temporary artifacts expire
+            # after 30 days; FINALIZE retags a delivered result's objects.
+            - Id: expire-temporary-artifacts
+              Status: Enabled
+              Prefix: layered-design/
+              TagFilters:
+                - Key: lifecycle
+                  Value: temporary
+              ExpirationInDays: 30
+
+    TextHtmlApiRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:service}-${sls:stage}-api-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal: { Service: lambda.amazonaws.com }
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: text-html-api
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+                  Resource: !GetAtt TextHtmlJobsTable.Arn
+                - Effect: Allow
+                  Action: states:StartExecution
+                  Resource: !Ref TextHtmlWorkflow
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub '${TextHtmlArtifactBucket.Arn}/layered-design/*'
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !GetAtt TextHtmlArtifactBucket.Arn
+                # The API writes only the canonical request.
+                - Effect: Allow
+                  Action: [s3:PutObject, s3:PutObjectTagging]
+                  Resource: !Sub '${TextHtmlArtifactBucket.Arn}/layered-design/*/ACCEPT_REQUEST/*'
+
+    TextHtmlWorkerRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:service}-${sls:stage}-worker-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal: { Service: lambda.amazonaws.com }
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: text-html-worker
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: [s3:GetObject, s3:PutObject, s3:PutObjectTagging]
+                  Resource: !Sub '${TextHtmlArtifactBucket.Arn}/layered-design/*'
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !GetAtt TextHtmlArtifactBucket.Arn
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                  Resource: !GetAtt TextHtmlJobsTable.Arn
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: ${file(./config.${sls:stage}.json):cloudinary_secret_arn}
+
+    TextHtmlWorkflowRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:service}-${sls:stage}-workflow-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal: { Service: states.amazonaws.com }
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: invoke-worker
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource:
+                    !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${self:service}-${sls:stage}-worker'
+
+    TextHtmlWorkflow:
+      Type: AWS::StepFunctions::StateMachine
+      Properties:
+        StateMachineName: ${self:service}-${sls:stage}-workflow
+        StateMachineType: STANDARD
+        RoleArn: !GetAtt TextHtmlWorkflowRole.Arn
+        Definition: ${file(./workflow-text-html.asl.json)}
+        DefinitionSubstitutions:
+          WorkerFunctionArn:
+            !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${self:service}-${sls:stage}-worker'
+
+  Outputs:
+    TextHtmlApiFunctionName:
+      Value: ${self:service}-${sls:stage}-api
+    TextHtmlWorkerFunctionName:
+      Value: ${self:service}-${sls:stage}-worker
+    TextHtmlWorkflowArn:
+      Value: !Ref TextHtmlWorkflow
+    TextHtmlArtifactBucketName:
+      Value: !Ref TextHtmlArtifactBucket
+    TextHtmlJobsTableName:
+      Value: !Ref TextHtmlJobsTable

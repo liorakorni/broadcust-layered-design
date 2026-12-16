@@ -69,7 +69,7 @@ COPY assets/fonts/ /usr/share/fonts/layered-design/
 RUN fc-cache -f \
     && fc-list | grep -qi heebo || (echo "Heebo not registered with fontconfig" && exit 1)
 
-COPY conf.py handler_api.py handler_stage.py ${LAMBDA_TASK_ROOT}/
+COPY conf.py handler_api.py handler_stage.py handler_text_html.py ${LAMBDA_TASK_ROOT}/
 COPY lib/ ${LAMBDA_TASK_ROOT}/lib/
 COPY prompts/ ${LAMBDA_TASK_ROOT}/prompts/
 
